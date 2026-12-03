@@ -3,8 +3,9 @@
 
 import frappe
 import requests
+from frappe import _
 from frappe.model.document import Document
-from frappe.utils import getdate, today
+from frappe.utils import escape_html, getdate, today
 
 
 class BiometricSyncSettings(Document):
@@ -56,6 +57,61 @@ class BiometricSyncSettings(Document):
 						msg=f"Row {idx}: Last Sync Datetime for <b>{row.terminal_sn}</b> cannot be later than today.",
 						title="Invalid Last Sync Datetime",
 					)
+
+		elif self.server_type == "Matrix Cosec":
+			self._validate_matrix_cosec_devices()
+			self._test_matrix_cosec_connection()
+
+	def _validate_matrix_cosec_devices(self) -> None:
+		for idx, row in enumerate(self.biometric_matrix_cosec_device, start=1):
+			if not row.device_name:
+				frappe.throw(
+					msg=_("Row {0}: Device Name is required.").format(idx),
+					title=_("Device Name Required"),
+				)
+			row.device_name = row.device_name.strip()
+			if not row.last_sync_datetime:
+				frappe.throw(
+					msg=_("Row {0}: Last Sync Datetime is required for device <b>{1}</b>.").format(
+						idx, row.device_name
+					),
+					title=_("Last Sync Datetime Required"),
+				)
+			if getdate(row.last_sync_datetime) > getdate(today()):
+				frappe.throw(
+					msg=_("Row {0}: Last Sync Datetime for <b>{1}</b> cannot be later than today.").format(
+						idx, row.device_name
+					),
+					title=_("Invalid Last Sync Datetime"),
+				)
+
+	def _test_matrix_cosec_connection(self) -> None:
+		"""Call COSEC event-ta for today to verify endpoint and credentials before saving."""
+		from biometric_integration.biometric_integration.api.base import (
+			MatrixCosecApiClient,
+			MatrixCosecApiError,
+		)
+
+		password = self.get_password("api_password", raise_exception=False)
+		if not self.endpoint_url or not self.api_user or not password:
+			frappe.throw(
+				msg=_("Endpoint URL, Api User and Api Password are required for Matrix Cosec."),
+				title=_("Matrix Cosec Connection Failed"),
+			)
+
+		client = MatrixCosecApiClient.__new__(MatrixCosecApiClient)
+		client.settings = self
+		client.base_url = self.endpoint_url.rstrip("/")
+		client.username = self.api_user
+		client.password = password
+
+		try:
+			client.fetch_events(today(), today())
+		except (requests.exceptions.RequestException, MatrixCosecApiError, ValueError) as e:
+			frappe.throw(
+				msg=_("Matrix Cosec connection test failed: {0}").format(escape_html(str(e))),
+				title=_("Matrix Cosec Connection Failed"),
+			)
 
 	def _authenticate_zkteco(self) -> None:
 		"""Call ZKTeco login API and persist the access token on the settings doc."""

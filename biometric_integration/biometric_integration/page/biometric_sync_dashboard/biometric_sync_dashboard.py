@@ -16,7 +16,12 @@ from biometric_integration.biometric_integration.doctype.biometric_sync_log.biom
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-_UNIT_COL = {"Bio Server": "location", "eTime Tracker Lite": "serial_no", "ZKTeco": "serial_no"}
+_UNIT_COL = {
+	"Bio Server": "location",
+	"eTime Tracker Lite": "serial_no",
+	"ZKTeco": "serial_no",
+	"Matrix Cosec": "serial_no",
+}
 
 
 def _settings():
@@ -28,6 +33,8 @@ def _settings():
 		all_units = [r.location for r in s.biometric_location_detail if r.location]
 	elif server_type == "ZKTeco":
 		all_units = [r.terminal_sn for r in s.biometric_zkteco_device if r.terminal_sn]
+	elif server_type == "Matrix Cosec":
+		all_units = [r.device_name for r in s.biometric_matrix_cosec_device if r.device_name]
 	else:
 		all_units = [r.serial_no for r in s.biometric_serial_detail if r.serial_no]
 	return s, server_type, unit_col, all_units

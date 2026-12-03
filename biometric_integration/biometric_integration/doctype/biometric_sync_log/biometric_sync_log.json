@@ -100,7 +100,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Server Type",
-   "options": "\nBio Server\neTime Tracker Lite\nZKTeco",
+   "options": "\nBio Server\neTime Tracker Lite\nZKTeco\nMatrix Cosec",
    "read_only": 1
   },
   {
@@ -152,7 +152,7 @@
    "fieldname": "employees_total",
    "fieldtype": "Int",
    "label": "Employees / Records Total",
-   "description": "Bio Server: equals total_records_received. eTime/ZKTeco: unique employees in response.",
+   "description": "Bio Server: equals total_records_received. eTime/ZKTeco/Matrix Cosec: unique employees in response.",
    "read_only": 1
   },
   {
@@ -212,7 +212,7 @@
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-06-09 00:00:00.000000",
+ "modified": "2026-12-03 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Biometric Integration",
  "name": "Biometric Sync Log",

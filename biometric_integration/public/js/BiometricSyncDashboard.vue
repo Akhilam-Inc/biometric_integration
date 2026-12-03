@@ -230,7 +230,7 @@
 								<tr>
 									<th class="col-dot"></th>
 									<th class="col-unit sortable" @click="sort('unit')">
-										{{ isEtime ? "Serial No" : "Location" }}
+										{{ unitLabel }}
 										<sort-icon
 											col="unit"
 											:sort-key="sortKey"
@@ -530,7 +530,7 @@
 			<!-- Unit + date range filter bar -->
 			<div class="bsd-unit-filter-bar">
 				<div class="bsd-filter-group">
-					<label>{{ isEtime ? "Serial No" : "Location" }}</label>
+					<label>{{ unitLabel }}</label>
 					<select v-model="unitFilter" class="bsd-select">
 						<option value="">— Select Unit —</option>
 						<option v-for="u in unitsList" :key="u" :value="u">{{ u }}</option>
@@ -729,7 +729,7 @@
 			</template>
 
 			<div v-else-if="!unitLoading && !unitHistory" class="bsd-tab2-hint">
-				Select a {{ isEtime ? "serial no" : "location" }} and date range, then click
+				Select a {{ unitLabel.toLowerCase() }} and date range, then click
 				<strong>Load History</strong> to view the daily breakdown.
 			</div>
 		</template>
@@ -1465,6 +1465,14 @@ const drawerHasIssues = computed(() => {
 });
 
 const isEtime = computed(() => dashData.value?.server_type === "eTime Tracker Lite");
+
+const UNIT_LABELS = {
+	"Bio Server": "Location",
+	"eTime Tracker Lite": "Serial No",
+	ZKTeco: "Terminal",
+	"Matrix Cosec": "Device",
+};
+const unitLabel = computed(() => UNIT_LABELS[dashData.value?.server_type] || "Location");
 
 const serverBadgeClass = computed(() =>
 	dashData.value?.server_type === "Bio Server" ? "badge-blue" : "badge-purple"

@@ -1,10 +1,11 @@
+import json
 import textwrap
 from datetime import date, datetime, time
 from enum import Enum
 
 import frappe
 import requests
-from frappe.utils import get_datetime
+from frappe.utils import get_datetime, getdate
 
 _ZKTECO_ACCESS_KEY = "zkteco_access_token"
 _ZKTECO_REFRESH_KEY = "zkteco_refresh_token"
@@ -517,3 +518,121 @@ class ZKTecoApiClient:
 
 		response.raise_for_status()
 		return response
+
+
+# ---------------------------------------------------------------------------
+# Matrix COSEC
+# ---------------------------------------------------------------------------
+
+MATRIX_COSEC_EVENT_URI = "/cosec/api.svc/v2/event-ta"
+MATRIX_COSEC_FIELDS = "userid,edate,etime,device_name,indexno"
+
+
+class MatrixCosecApiError(Exception):
+	"""Raised when the COSEC server answers with a `failed:` status line."""
+
+
+def parse_matrix_cosec_response(text: str) -> list:
+	"""Turn a COSEC event-ta response body into a list of event dicts.
+
+	COSEC answers HTTP 200 for both data and errors:
+	  - data:        {"event-ta": [{...}, ...]}
+	  - no data:     "success: 0030100000 : No records found"
+	  - any failure: "failed: <code> : <message>"
+	"""
+	body = (text or "").strip()
+	if not body:
+		return []
+
+	lowered = body.lower()
+	if lowered.startswith("failed"):
+		raise MatrixCosecApiError(body)
+	if lowered.startswith("success"):
+		return []
+
+	data = json.loads(body)
+	return data.get("event-ta") or []
+
+
+class MatrixCosecApiClient:
+	"""
+	REST client for the Matrix COSEC (CENTRA) web API.
+
+	Auth: HTTP Basic on every request.
+	The event-ta endpoint has no device filter and is date-granular (DDMMYYYY),
+	so one call returns punches for every device in the date range — callers
+	filter by device_name in-app. Parameters are `;`-separated in the query
+	string, so the URL is built by hand instead of via requests' `params=`.
+	"""
+
+	def __init__(self) -> None:
+		self.settings = frappe.get_single("Biometric Sync Settings")
+		self.base_url = (self.settings.endpoint_url or "").rstrip("/")
+		self.username = self.settings.api_user
+		self.password = self.settings.get_password("api_password")
+
+	def build_url(self, from_date, to_date) -> str:
+		date_range = f"{getdate(from_date).strftime('%d%m%Y')}-{getdate(to_date).strftime('%d%m%Y')}"
+		return (
+			f"{self.base_url}{MATRIX_COSEC_EVENT_URI}?action=get;format=json;"
+			f"field-name={MATRIX_COSEC_FIELDS};date-range={date_range}"
+		)
+
+	def fetch_events(self, from_date, to_date) -> list:
+		"""Raw fetch without logging — used by the settings connection test."""
+		response = requests.get(
+			self.build_url(from_date, to_date),
+			auth=(self.username, self.password),
+			timeout=60,
+		)
+		response.raise_for_status()
+		return parse_matrix_cosec_response(response.text)
+
+	def get_events(
+		self,
+		from_date,
+		to_date,
+		device_name: str,
+		sync_date=None,
+		last_sync_datetime=None,
+		is_missing_date: bool = False,
+	) -> list:
+		"""
+		Fetch T&A events for the date range and record the call in Biometric Sync Log.
+
+		The full (all-device) event list is stored as response_data so
+		retry_checkin_creation can re-process it without hitting COSEC again.
+		Raises on any HTTP / COSEC failure after logging it.
+		"""
+		from biometric_integration.biometric_integration.api.utils import create_biometric_log
+
+		url = self.build_url(from_date, to_date)
+		log = create_biometric_log(
+			method="MatrixCosecApiClient.get_events",
+			request_data={"url": url, "device_name": device_name},
+			make_new=True,
+		)
+		frappe.flags.request_id = log.name
+		_stamp_log_identity(
+			log.name,
+			server_type="Matrix Cosec",
+			serial_no=device_name or "",
+			sync_date=sync_date,
+			last_sync_datetime=last_sync_datetime,
+			is_missing_date_sync=1 if is_missing_date else 0,
+		)
+
+		try:
+			events = self.fetch_events(from_date, to_date)
+			create_biometric_log(
+				message=f"Fetched {len(events)} events",
+				response_data=events,
+				status="Success",
+			)
+			return events
+
+		except Exception as e:
+			create_biometric_log(message="Matrix Cosec Event Fetch Error", exception=e, status="Error")
+			frappe.flags.request_id = None
+			frappe.log_error(title="Matrix Cosec API Error", message=frappe.get_traceback())
+			raise

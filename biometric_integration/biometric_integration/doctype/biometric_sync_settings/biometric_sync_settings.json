@@ -14,7 +14,8 @@
   "biometric_serial_detail",
   "biometric_zkteco_device",
   "zkteco_auth_token",
-  "zkteco_refresh_token"
+  "zkteco_refresh_token",
+  "biometric_matrix_cosec_device"
  ],
  "fields": [
   {
@@ -22,7 +23,7 @@
    "fieldname": "server_type",
    "fieldtype": "Select",
    "label": "Server Type",
-   "options": "Bio Server\neTime Tracker Lite\nZKTeco",
+   "options": "Bio Server\neTime Tracker Lite\nZKTeco\nMatrix Cosec",
    "reqd": 1
   },
   {
@@ -84,12 +85,19 @@
    "fieldtype": "Password",
    "label": "ZKTeco Refresh Token",
    "read_only": 1
+  },
+  {
+   "depends_on": "eval:doc.server_type == \"Matrix Cosec\"",
+   "fieldname": "biometric_matrix_cosec_device",
+   "fieldtype": "Table",
+   "label": "Biometric Matrix Cosec Device",
+   "options": "Biometric Matrix Cosec Device"
   }
  ],
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-06-09 00:00:00.000000",
+ "modified": "2026-12-03 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Biometric Integration",
  "name": "Biometric Sync Settings",
