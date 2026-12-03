@@ -16,7 +16,7 @@ from biometric_integration.biometric_integration.doctype.biometric_sync_log.biom
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-_UNIT_COL = {"Bio Server": "location", "eTime Tracker Lite": "serial_no"}
+_UNIT_COL = {"Bio Server": "location", "eTime Tracker Lite": "serial_no", "ZKTeco": "serial_no"}
 
 
 def _settings():
@@ -26,6 +26,8 @@ def _settings():
 	unit_col = _UNIT_COL.get(server_type, "location")
 	if server_type == "Bio Server":
 		all_units = [r.location for r in s.biometric_location_detail if r.location]
+	elif server_type == "ZKTeco":
+		all_units = [r.terminal_sn for r in s.biometric_zkteco_device if r.terminal_sn]
 	else:
 		all_units = [r.serial_no for r in s.biometric_serial_detail if r.serial_no]
 	return s, server_type, unit_col, all_units
@@ -62,7 +64,7 @@ def _fetch_logs(unit_col: str, server_type: str, sync_date: str):
 	dashboard without any post-query JSON parsing.
 	"""
 	return frappe.db.sql(
-		"""
+		f"""
 		SELECT
 			name,
 			sync_date,
@@ -83,7 +85,7 @@ def _fetch_logs(unit_col: str, server_type: str, sync_date: str):
 		WHERE sync_date = %(sync_date)s
 		  AND server_type = %(server_type)s
 		ORDER BY modified DESC
-		""".format(unit_col=unit_col),
+		""",
 		{"sync_date": sync_date, "server_type": server_type},
 		as_dict=True,
 	)
@@ -311,7 +313,7 @@ def get_unit_history(unit, from_date, to_date):
 	_s, server_type, unit_col, _a = _settings()
 
 	logs = frappe.db.sql(
-		"""
+		f"""
 		SELECT
 			name,
 			sync_date,
@@ -329,7 +331,7 @@ def get_unit_history(unit, from_date, to_date):
 		  AND sync_date BETWEEN %(from_date)s AND %(to_date)s
 		  AND server_type = %(server_type)s
 		ORDER BY sync_date DESC, modified DESC
-		""".format(unit_col=unit_col),
+		""",
 		{"unit": unit, "from_date": from_date, "to_date": to_date, "server_type": server_type},
 		as_dict=True,
 	)
