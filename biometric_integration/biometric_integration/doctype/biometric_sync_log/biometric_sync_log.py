@@ -3,6 +3,7 @@
 
 import json
 import xml.etree.ElementTree as ET
+from datetime import datetime
 
 import frappe
 from frappe import _
@@ -248,9 +249,36 @@ def sync_all():
 			if queued:
 				update_zkteco_sync_settings(row.terminal_sn, frappe.utils.now_datetime())
 
+	elif settings.server_type == "Matrix Cosec":
+		for row in settings.biometric_matrix_cosec_device:
+			if not row.device_name or not row.last_sync_datetime:
+				continue
+
+			current = getdate(row.last_sync_datetime)
+			if current > yesterday:
+				continue
+
+			queued = 0
+			while current <= yesterday:
+				frappe.enqueue(
+					method=run_sync_job,
+					serial_no=row.device_name,
+					sync_date=str(current),
+					is_missing_date=True,
+					queue="short",
+					timeout=3500,
+					is_async=True,
+					enqueue_after_commit=True,
+				)
+				current = add_days(current, 1)
+				queued += 1
+
+			if queued:
+				update_matrix_cosec_sync_settings(row.device_name, frappe.utils.now_datetime())
+
 
 # ---------------------------------------------------------------------------
-# Universal sync job (Bio Server + eTime Tracker Lite + ZKTeco)
+# Universal sync job (Bio Server + eTime Tracker Lite + ZKTeco + Matrix Cosec)
 # ---------------------------------------------------------------------------
 
 
@@ -273,13 +301,14 @@ def run_sync_job_background(
 				title="Last Sync Date Required",
 			)
 	else:
-		# eTime Tracker Lite and ZKTeco both use serial_no + last_sync_datetime
+		# eTime Tracker Lite, ZKTeco and Matrix Cosec all use serial_no + last_sync_datetime
+		# (serial_no carries the terminal SN / COSEC device name).
 		if not serial_no:
-			frappe.throw("Serial No is required.", title="Serial No Required")
+			frappe.throw(_("Serial No is required."), title=_("Serial No Required"))
 		if not last_sync_datetime:
 			frappe.throw(
-				f"Last Sync Datetime is required for serial <b>{serial_no}</b>.",
-				title="Last Sync Datetime Required",
+				_("Last Sync Datetime is required for serial <b>{0}</b>.").format(serial_no),
+				title=_("Last Sync Datetime Required"),
 			)
 
 	frappe.enqueue(
@@ -310,6 +339,7 @@ def run_sync_job(
 	eTime missing:  serial_no + sync_date           (from = date 00:00, to = date 23:59:59)
 	ZKTeco regular: serial_no + last_sync_datetime  (to_datetime = now)
 	ZKTeco missing: serial_no + sync_date           (from = date 00:00, to = date 23:59:59)
+	Matrix Cosec:   same as ZKTeco, serial_no = COSEC device_name
 	"""
 	settings = frappe.get_single("Biometric Sync Settings")
 	server_type = settings.server_type
@@ -317,6 +347,14 @@ def run_sync_job(
 	if server_type == "ZKTeco":
 		return _run_zkteco_sync_job(
 			terminal_sn=serial_no,
+			sync_date=sync_date,
+			last_sync_datetime=last_sync_datetime,
+			is_missing_date=is_missing_date,
+		)
+
+	if server_type == "Matrix Cosec":
+		return _run_matrix_cosec_sync_job(
+			device_name=serial_no,
 			sync_date=sync_date,
 			last_sync_datetime=last_sync_datetime,
 			is_missing_date=is_missing_date,
@@ -420,19 +458,83 @@ def _run_zkteco_sync_job(
 	)
 
 
+def _run_matrix_cosec_sync_job(
+	device_name: str,
+	sync_date=None,
+	last_sync_datetime=None,
+	is_missing_date: bool = False,
+):
+	"""Matrix Cosec background job body (REST/Basic auth, date-granular API)."""
+	from biometric_integration.biometric_integration.api.base import MatrixCosecApiClient
+
+	now = frappe.utils.now_datetime()
+	if is_missing_date and sync_date:
+		from_date = to_date = getdate(sync_date)
+		window_from = f"{sync_date} 00:00:00"
+		window_to = f"{sync_date} 23:59:59"
+	elif last_sync_datetime:
+		# COSEC only accepts whole days — fetch from the pointer's date to today,
+		# then trim to the exact [last_sync_datetime, now] window in-app.
+		from_date = getdate(last_sync_datetime)
+		to_date = getdate(now)
+		window_from = str(last_sync_datetime)
+		window_to = str(now)
+	else:
+		frappe.log_error(
+			title="Matrix Cosec Sync Skipped",
+			message=f"device_name={device_name}: no sync_date or last_sync_datetime to sync from.",
+		)
+		return
+
+	try:
+		events = MatrixCosecApiClient().get_events(
+			from_date,
+			to_date,
+			device_name=device_name,
+			sync_date=sync_date,
+			last_sync_datetime=window_from,
+			is_missing_date=is_missing_date,
+		)
+	except Exception:
+		# get_events already logged the failure on the Biometric Sync Log record
+		return
+
+	stats = process_device_logs_matrix_cosec(
+		events, device_name=device_name, from_dt=window_from, to_dt=window_to
+	)
+
+	if not is_missing_date:
+		update_matrix_cosec_sync_settings(device_name, now)
+
+	_write_sync_log(
+		server_type="Matrix Cosec",
+		location=None,
+		serial_no=device_name,
+		sync_date=sync_date,
+		last_sync_datetime=window_from,
+		is_missing_date=is_missing_date,
+		stats=stats,
+	)
+
+
 def _process_response(server_type, response_data, serial_no=None):
 	"""Dispatch to the mode-specific parser. All return the same stats dict."""
 	if server_type == "Bio Server":
 		return process_device_logs(response_data)
 	if server_type == "eTime Tracker Lite":
 		return process_device_logs_etime(response_data, serial_no=serial_no)
-	# ZKTeco — response_data may be a list (fresh sync) or a JSON string (retry from stored log)
+	# ZKTeco / Matrix Cosec — response_data may be a list (fresh sync) or a JSON string
+	# (retry from stored log)
 	if isinstance(response_data, str):
 		try:
 			response_data = json.loads(response_data)
 		except Exception:
-			frappe.log_error(title="ZKTeco: response_data parse error", message=response_data[:500])
+			frappe.log_error(title=f"{server_type}: response_data parse error", message=response_data[:500])
 			return dict(_EMPTY_STATS)
+	if server_type == "Matrix Cosec":
+		# Stored list holds whole days for every device; the device filter is enough
+		# because duplicate checkins are skipped.
+		return process_device_logs_matrix_cosec(response_data, device_name=serial_no)
 	return process_device_logs_zkteco(response_data, terminal_sn=serial_no)
 
 
@@ -490,6 +592,23 @@ def update_zkteco_sync_settings(terminal_sn, last_sync_datetime):
 			update_modified=False,
 		)
 		frappe.publish_realtime("biometric_sync_update", {"serial_no": terminal_sn, "status": "success"})
+
+
+def update_matrix_cosec_sync_settings(device_name, last_sync_datetime):
+	row = frappe.db.get_value(
+		"Biometric Matrix Cosec Device",
+		{"parent": "Biometric Sync Settings", "device_name": device_name},
+		"name",
+	)
+	if row:
+		frappe.db.set_value(
+			"Biometric Matrix Cosec Device",
+			row,
+			"last_sync_datetime",
+			last_sync_datetime,
+			update_modified=False,
+		)
+		frappe.publish_realtime("biometric_sync_update", {"serial_no": device_name, "status": "success"})
 
 
 # ---------------------------------------------------------------------------
@@ -817,6 +936,115 @@ def _get_zkteco_machine_type(terminal_sn: str | None) -> str:
 	)
 
 
+def _create_checkins(
+	punches_by_code: dict,
+	device_label: str,
+	log_type: str,
+	total_records_received: int,
+	bad_lines: int = 0,
+) -> dict:
+	"""
+	Shared Employee Checkin writer for the REST-based server types (ZKTeco, Matrix Cosec).
+
+	punches_by_code: {attendance_device_id: [datetime, ...]}
+	Employees and already-existing checkins are batch-fetched up front so the
+	per-punch loop does only dict / set lookups. Commits per employee (background
+	job context) so one bad employee doesn't roll back the others.
+	Returns the stats dict shape shared by every processor.
+	"""
+	stats = dict(_EMPTY_STATS)
+	stats["bad_lines"] = bad_lines
+	stats["total_records_received"] = total_records_received
+	stats["employees_total"] = len(punches_by_code)
+	if not punches_by_code:
+		return stats
+
+	employees_by_code: dict = {}
+	for r in frappe.get_all(
+		"Employee",
+		filters=[["attendance_device_id", "in", list(punches_by_code)]],
+		fields=["name", "attendance_device_id", "status"],
+		limit=0,  # bounded by the IN list of device ids in this batch
+	):
+		employees_by_code[r.attendance_device_id] = r
+
+	all_times = [t for times in punches_by_code.values() for t in times]
+	existing: set = set()
+	employee_names = [e.name for e in employees_by_code.values()]
+	if employee_names:
+		for r in frappe.get_all(
+			"Employee Checkin",
+			filters=[
+				["employee", "in", employee_names],
+				["time", "between", [min(all_times), max(all_times)]],
+			],
+			fields=["employee", "time"],
+			limit=0,  # bounded by employee list + this batch's time window
+		):
+			existing.add((r.employee, get_datetime(r.time)))
+
+	created = 0
+	skipped_duplicate = 0
+	skipped_no_employee: list = []
+	skipped_inactive: list = []
+	errored_employees: list = []
+
+	for code, punch_times in punches_by_code.items():
+		emp = employees_by_code.get(code)
+		if not emp:
+			skipped_no_employee.append(code)
+			continue
+		if emp.status != "Active":
+			skipped_inactive.append(code)
+			continue
+
+		try:
+			for punch_time in punch_times:
+				if (emp.name, punch_time) in existing:
+					skipped_duplicate += 1
+					continue
+				try:
+					frappe.get_doc(
+						{
+							"doctype": "Employee Checkin",
+							"employee": emp.name,
+							"time": punch_time,
+							"device_id": device_label,
+							"log_type": log_type,
+						}
+					).insert(ignore_permissions=True)
+					existing.add((emp.name, punch_time))
+					created += 1
+				except Exception:
+					errored_employees.append(code)
+					frappe.log_error(
+						title=f"{device_label}: Checkin insert error",
+						message=f"Emp: {code} at {punch_time}\n{frappe.get_traceback()}",
+					)
+					frappe.db.rollback()
+
+			frappe.db.commit()
+
+		except Exception:
+			frappe.db.rollback()
+			errored_employees.append(code)
+			frappe.log_error(
+				title=f"{device_label}: Employee group error",
+				message=f"Emp Code: {code}\n{frappe.get_traceback()}",
+			)
+
+	stats.update(
+		{
+			"created": created,
+			"skipped_duplicate": skipped_duplicate,
+			"skipped_no_employee": list(set(skipped_no_employee)),
+			"skipped_inactive": list(set(skipped_inactive)),
+			"errored_employees": list(set(errored_employees)),
+		}
+	)
+	return stats
+
+
 def process_device_logs_zkteco(transactions: list, terminal_sn: str | None = None) -> dict:
 	"""
 	Process a flat list of ZKTeco transaction dicts (already parsed JSON) and
@@ -825,104 +1053,108 @@ def process_device_logs_zkteco(transactions: list, terminal_sn: str | None = Non
 	terminal_sn is passed as a query param to the API, but we also filter in-app
 	as a safety net in case the API returns stray records.
 	Maps emp_code → attendance_device_id → Employee.
-	Returns the same stats dict shape as the other processors.
 	"""
 	if not transactions:
 		return dict(_EMPTY_STATS)
-
-	device_id_label = terminal_sn or "ZKTeco"
-	log_type = _get_zkteco_machine_type(terminal_sn)
 
 	# Safety-net filter — the API already filters by terminal_sn, but guard against stray records.
 	if terminal_sn:
 		transactions = [t for t in transactions if t.get("terminal_sn") == terminal_sn]
 
-	total_records_received = len(transactions)
-
-	# Batch-fetch all emp_codes present in this result to avoid N+1 DB calls.
-	emp_codes = list({t.get("emp_code", "") for t in transactions if t.get("emp_code")})
-	employees_by_code: dict = {}
-	if emp_codes:
-		rows = frappe.get_all(
-			"Employee",
-			filters={"attendance_device_id": ["in", emp_codes]},
-			fields=["name", "attendance_device_id", "status"],
-		)
-		for r in rows:
-			employees_by_code[r.attendance_device_id] = r
-
-	# Group punches by employee so we can commit per-employee (same pattern as eTime).
-	logs_by_emp: dict = {}
+	punches_by_code: dict = {}
+	bad_lines = 0
 	for record in transactions:
 		emp_code = record.get("emp_code", "")
 		punch_time_str = record.get("punch_time", "")
-		if emp_code and punch_time_str:
-			logs_by_emp.setdefault(emp_code, []).append(punch_time_str)
-
-	created = 0
-	skipped_duplicate = 0
-	skipped_no_employee: list = []
-	skipped_inactive: list = []
-	errored_employees: list = []
-
-	for emp_code, punch_time_strs in logs_by_emp.items():
+		if not (emp_code and punch_time_str):
+			continue
 		try:
-			emp = employees_by_code.get(emp_code)
-			if not emp:
-				skipped_no_employee.append(emp_code)
-				continue
-
-			if emp.status != "Active":
-				skipped_inactive.append(emp_code)
-				continue
-
-			for punch_time_str in punch_time_strs:
-				try:
-					punch_time = get_datetime(punch_time_str)
-
-					if frappe.db.exists("Employee Checkin", {"employee": emp.name, "time": punch_time}):
-						skipped_duplicate += 1
-						continue
-
-					frappe.get_doc(
-						{
-							"doctype": "Employee Checkin",
-							"employee": emp.name,
-							"time": punch_time,
-							"device_id": device_id_label,
-							"log_type": log_type,
-						}
-					).insert(ignore_permissions=True)
-					created += 1
-
-				except Exception:
-					errored_employees.append(emp_code)
-					frappe.log_error(
-						title="ZKTeco: Checkin insert error",
-						message=f"Emp: {emp_code} at {punch_time_str}\n{frappe.get_traceback()}",
-					)
-					frappe.db.rollback()
-
-			frappe.db.commit()
-
+			punches_by_code.setdefault(emp_code, []).append(get_datetime(punch_time_str))
 		except Exception:
-			frappe.db.rollback()
-			errored_employees.append(emp_code)
-			frappe.log_error(
-				title="ZKTeco: Employee group error",
-				message=f"Emp Code: {emp_code}\n{frappe.get_traceback()}",
-			)
+			bad_lines += 1
 
-	return {
-		"created": created,
-		"skipped_duplicate": skipped_duplicate,
-		"skipped_no_employee": list(set(skipped_no_employee)),
-		"skipped_inactive": list(set(skipped_inactive)),
-		"errored_employees": list(set(errored_employees)),
-		"bad_lines": 0,
-		"total_records_received": total_records_received,
-		"employees_total": len(logs_by_emp),
-	}
+	return _create_checkins(
+		punches_by_code,
+		device_label=terminal_sn or "ZKTeco",
+		log_type=_get_zkteco_machine_type(terminal_sn),
+		total_records_received=len(transactions),
+		bad_lines=bad_lines,
+	)
+
+
+# ---------------------------------------------------------------------------
+# Matrix Cosec response processor
+# ---------------------------------------------------------------------------
+
+_MATRIX_COSEC_DT_FORMAT = "%d/%m/%Y %H:%M:%S"
+
+
+def _get_matrix_cosec_machine_type(device_name: str | None) -> str:
+	"""Look up the configured Machine Type (IN/OUT) for a COSEC device, default IN."""
+	if not device_name:
+		return "IN"
+	return (
+		frappe.db.get_value(
+			"Biometric Matrix Cosec Device",
+			{"parent": "Biometric Sync Settings", "device_name": device_name},
+			"machine_type",
+		)
+		or "IN"
+	)
+
+
+def process_device_logs_matrix_cosec(
+	events: list,
+	device_name: str | None = None,
+	from_dt=None,
+	to_dt=None,
+) -> dict:
+	"""
+	Process COSEC event-ta dicts ({userid, edate "DD/MM/YYYY", etime "HH:MM:SS", device_name})
+	and create Employee Checkins.
+
+	COSEC has no device filter and is date-granular, so the list holds every
+	device's punches for whole days: filter by device_name here, and — for a
+	regular (non-missing-date) sync — keep only punches inside [from_dt, to_dt].
+	Maps userid → attendance_device_id → Employee.
+	"""
+	if not events:
+		return dict(_EMPTY_STATS)
+
+	if device_name:
+		events = [e for e in events if (e.get("device_name") or "").strip() == device_name]
+
+	from_dt = get_datetime(from_dt) if from_dt else None
+	to_dt = get_datetime(to_dt) if to_dt else None
+
+	punches_by_code: dict = {}
+	bad_lines = 0
+	total = 0
+	for event in events:
+		userid = (event.get("userid") or "").strip()
+		try:
+			punch_time = datetime.strptime(
+				f"{event.get('edate', '').strip()} {event.get('etime', '').strip()}",
+				_MATRIX_COSEC_DT_FORMAT,
+			)
+		except ValueError:
+			bad_lines += 1
+			continue
+		if not userid:
+			bad_lines += 1
+			continue
+		if (from_dt and punch_time < from_dt) or (to_dt and punch_time > to_dt):
+			continue
+		total += 1
+		punches_by_code.setdefault(userid, []).append(punch_time)
+
+	return _create_checkins(
+		punches_by_code,
+		device_label=device_name or "Matrix Cosec",
+		log_type=_get_matrix_cosec_machine_type(device_name),
+		total_records_received=total,
+		bad_lines=bad_lines,
+	)
 
 
 # ---------------------------------------------------------------------------
